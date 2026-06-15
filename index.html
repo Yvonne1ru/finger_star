@@ -1,0 +1,622 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>星流指尖 · 拉伸银河桥 | 手势交互特效</title>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+    <style>
+        body { margin: 0; padding: 0; background-color: #03030d; overflow: hidden; font-family: 'Segoe UI', system-ui, sans-serif; }
+        #canvas-container { position: relative; width: 100vw; height: 100vh; }
+        #input_video { position: absolute; top: 12px; left: 12px; width: 150px; height: 113px; border-radius: 12px; opacity: 0.5; transform: scaleX(-1); z-index: 10; border: 1px solid rgba(255, 215, 0, 0.5); box-shadow: 0 0 10px rgba(0,0,0,0.4); backdrop-filter: blur(2px); }
+        #output_canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; transform: scaleX(-1); z-index: 5; }
+        #loading { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); color: #FFE6B0; font-size: 1rem; z-index: 20; text-align: center; background: rgba(0,0,0,0.6); padding: 12px 24px; border-radius: 48px; backdrop-filter: blur(8px); border: 1px solid #FFD966; pointer-events: none; font-weight: 500; white-space: nowrap; }
+        #ai-status { position: absolute; top: 16px; right: 16px; background: rgba(5, 10, 25, 0.75); color: #B9D2FF; padding: 6px 16px; border-radius: 40px; font-size: 0.75rem; z-index: 20; border: 1px solid rgba(255, 200, 100, 0.4); backdrop-filter: blur(8px); transition: all 0.2s ease; font-weight: 500; letter-spacing: 1px; }
+        #ai-status.active { color: #FFE484; border-color: #FFC857; box-shadow: 0 0 12px rgba(255, 200, 80, 0.4); }
+        .instructions { position: absolute; bottom: 16px; left: 16px; color: rgba(240, 240, 255, 0.85); font-size: 0.7rem; z-index: 20; line-height: 1.5; background: rgba(0, 0, 0, 0.5); padding: 10px 16px; border-radius: 20px; backdrop-filter: blur(8px); border: 1px solid rgba(255, 215, 0, 0.2); font-weight: 500; max-width: 250px; }
+        .highlight { color: #FFE484; font-weight: bold; }
+    </style>
+</head>
+<body>
+<div id="canvas-container">
+    <video id="input_video" playsinline></video>
+    <canvas id="output_canvas"></canvas>
+    <div id="ai-status">✨ 星流链接中</div>
+    <div id="loading">✨ 唤醒光丝 · 请允许摄像头 ✨</div>
+    <div class="instructions">
+        ✨ <b class="highlight">拇指+食指捏合</b> → 金色星流环绕指尖<br>
+        🌊 <b class="highlight">单指划动</b> → 青蓝柔光流水尾迹<br>
+        🎆 <b class="highlight">全开掌(掌心朝前)</b> → 柔紫烟花<br>
+        🌀 <b class="highlight">双手合十</b> → 星系漩涡<br>
+        ⚡ <b class="highlight">合十后拉开</b> → 银河光桥 · 随距离不断拉伸
+    </div>
+</div>
+
+<script>
+    (function(){
+        const videoElement = document.getElementById('input_video');
+        const canvasElement = document.getElementById('output_canvas');
+        const canvasCtx = canvasElement.getContext('2d');
+        const loadingElement = document.getElementById('loading');
+        const aiStatusElement = document.getElementById('ai-status');
+
+        function resizeCanvas() {
+            canvasElement.width = window.innerWidth;
+            canvasElement.height = window.innerHeight;
+        }
+        window.addEventListener('resize', resizeCanvas);
+        resizeCanvas();
+
+        // 性能参数
+        let particles = [];
+        const MAX_PARTICLES = 2500;
+        let frameCount = 0;
+        
+        // 银河桥状态 (用于持续拉伸效果)
+        let galaxyBridge = {
+            active: false,
+            pointA: { x: 0, y: 0 },
+            pointB: { x: 0, y: 0 },
+            intensity: 0,
+            length: 0,
+            age: 0
+        };
+        
+        // 颜色工具
+        function getSoftColor(alpha, type, extraBright = false) {
+            let hue, sat, light;
+            switch(type) {
+                case 'firework': hue = 290 + Math.random() * 40; sat = 70; light = 70; break;
+                case 'trail': hue = 185 + Math.random() * 25; sat = 75; light = 72; break;
+                case 'star_stream': hue = 48 + Math.random() * 12; sat = 92; light = 74; break;
+                case 'galaxy_core': hue = 280 + Math.random() * 40; sat = 75; light = 68; break;
+                case 'galaxy_bridge': hue = 210 + Math.random() * 55; sat = 85; light = 70; break;
+                case 'star_burst': hue = 45 + Math.random() * 20; sat = 98; light = 78; break;
+                default: hue = 210; sat = 65; light = 70;
+            }
+            if (extraBright) light += 10;
+            return `hsla(${hue}, ${sat}%, ${light}%, ${alpha})`;
+        }
+
+        class Particle {
+            constructor(x, y, type, vx = 0, vy = 0, intensity = 1.0, isFollowing = false, bridgeData = null) {
+                this.x = x;
+                this.y = y;
+                this.type = type;
+                this.life = 1.0;
+                this.isFollowing = isFollowing;
+                this.bridgeRef = bridgeData; // 用于桥粒子追踪线段
+                
+                if (type === 'firework') {
+                    const angle = Math.random() * Math.PI * 2;
+                    const speed = (Math.random() * 2.8 + 1.2) * intensity;
+                    this.vx = Math.cos(angle) * speed;
+                    this.vy = Math.sin(angle) * speed;
+                    this.size = (Math.random() * 2.2 + 0.8) * intensity;
+                    this.decay = Math.random() * 0.018 + 0.01;
+                    this.gravity = 0.07;
+                } else if (type === 'trail') {
+                    this.vx = vx; this.vy = vy;
+                    this.size = (Math.random() * 2.0 + 1.0) * intensity;
+                    this.decay = Math.random() * 0.012 + 0.007;
+                    this.gravity = 0.008;
+                    this.waveX = (Math.random() - 0.5) * 0.8;
+                    this.waveY = (Math.random() - 0.5) * 0.8;
+                    this.waveSpeed = Math.random() * 0.1 + 0.05;
+                } else if (type === 'star_stream') {
+                    this.size = (Math.random() * 1.8 + 0.7) * intensity;
+                    this.decay = Math.random() * 0.012 + 0.006;
+                    this.twinkleSpeed = Math.random() * 0.2 + 0.1;
+                    this.twinkleOffset = Math.random() * Math.PI * 2;
+                    if (this.isFollowing) {
+                        this.offsetX = (Math.random() - 0.5) * 28;
+                        this.offsetY = (Math.random() - 0.5) * 28;
+                        this.vx = 0; this.vy = 0;
+                    } else {
+                        this.vx = (Math.random() - 0.5) * 0.8;
+                        this.vy = (Math.random() - 0.5) * 0.6 - 0.3;
+                    }
+                } else if (type === 'galaxy_bridge') {
+                    // 桥粒子：沿线段运动或向外扩散
+                    this.size = (Math.random() * 3.2 + 1.5) * intensity;
+                    this.decay = Math.random() * 0.01 + 0.004;
+                    this.vx = vx;
+                    this.vy = vy;
+                    this.gravity = 0;
+                } else if (type === 'galaxy_core') {
+                    this.vx = vx; this.vy = vy;
+                    this.size = (Math.random() * 2.5 + 1.2) * intensity;
+                    this.decay = Math.random() * 0.01 + 0.005;
+                    this.rotationSpeed = (Math.random() - 0.5) * 0.06;
+                } else if (type === 'star_burst') {
+                    const angle = Math.random() * Math.PI * 2;
+                    const speed = (Math.random() * 1.8 + 0.8) * intensity;
+                    this.vx = Math.cos(angle) * speed;
+                    this.vy = Math.sin(angle) * speed;
+                    this.size = (Math.random() * 2.2 + 1.2) * intensity;
+                    this.decay = Math.random() * 0.02 + 0.012;
+                    this.gravity = 0.02;
+                } else if (type === 'idle') {
+                    this.vx = vx; this.vy = vy;
+                    this.size = Math.random() * 0.8 + 0.4;
+                    this.decay = Math.random() * 0.003 + 0.002;
+                }
+            }
+
+            update(targetX, targetY, bridgePoints = null) {
+                this.life -= this.decay;
+                if (this.type === 'star_stream' && this.isFollowing && targetX !== undefined) {
+                    const finalX = targetX + (this.offsetX || 0);
+                    const finalY = targetY + (this.offsetY || 0);
+                    this.x += (finalX - this.x) * 0.28;
+                    this.y += (finalY - this.y) * 0.28;
+                } else if (this.type === 'firework') {
+                    this.vx *= 0.96;
+                    this.vy *= 0.96;
+                    this.vy += this.gravity;
+                    this.x += this.vx;
+                    this.y += this.vy;
+                } else if (this.type === 'trail') {
+                    let waveOffsetX = Math.sin(Date.now() * this.waveSpeed + this.waveX) * 0.5;
+                    let waveOffsetY = Math.cos(Date.now() * this.waveSpeed * 0.7 + this.waveY) * 0.5;
+                    this.x += this.vx + waveOffsetX;
+                    this.y += this.vy + waveOffsetY;
+                    this.vy += this.gravity;
+                    this.vx *= 0.98;
+                    this.vy *= 0.98;
+                } else if (this.type === 'galaxy_bridge') {
+                    // 桥粒子：如果还有桥激活，则继续向外延伸；否则自由飘散
+                    if (bridgePoints && bridgePoints.active) {
+                        // 向远离中心的方向移动，产生拉伸感
+                        this.x += this.vx;
+                        this.y += this.vy;
+                        this.vx *= 0.99;
+                        this.vy *= 0.99;
+                    } else {
+                        this.x += this.vx;
+                        this.y += this.vy;
+                        this.vx *= 0.98;
+                        this.vy *= 0.98;
+                    }
+                } else if (this.type === 'star_stream' && !this.isFollowing) {
+                    this.x += this.vx;
+                    this.y += this.vy;
+                    this.vy -= 0.008;
+                } else if (this.type === 'star_burst') {
+                    this.x += this.vx;
+                    this.y += this.vy;
+                    this.vy += 0.02;
+                    this.vx *= 0.98;
+                } else if (this.type === 'galaxy_core') {
+                    const speed = Math.hypot(this.vx, this.vy);
+                    if (speed > 0.1) {
+                        const angle = Math.atan2(this.vy, this.vx) + this.rotationSpeed;
+                        this.vx = Math.cos(angle) * speed;
+                        this.vy = Math.sin(angle) * speed;
+                    }
+                    this.x += this.vx;
+                    this.y += this.vy;
+                } else if (this.type === 'idle') {
+                    this.x += this.vx;
+                    this.y += this.vy;
+                }
+                if (this.x < -150 || this.x > canvasElement.width + 150 || this.y < -150 || this.y > canvasElement.height + 200) {
+                    this.life = 0;
+                }
+            }
+
+            draw(ctx) {
+                if (this.life <= 0) return;
+                let alpha = Math.min(this.life, 0.92);
+                
+                if (this.type === 'star_stream') {
+                    const twinkle = Math.sin(Date.now() * this.twinkleSpeed + this.twinkleOffset);
+                    let sizeVar = this.size * (1 + twinkle * 0.5);
+                    let brightAlpha = alpha * (0.75 + twinkle * 0.35);
+                    ctx.fillStyle = getSoftColor(brightAlpha, 'star_stream', true);
+                    ctx.shadowBlur = 10;
+                    ctx.shadowColor = `rgba(255, 200, 70, 0.7)`;
+                    ctx.beginPath();
+                    ctx.arc(this.x, this.y, sizeVar * 0.8, 0, Math.PI * 2);
+                    ctx.fill();
+                    ctx.fillStyle = `rgba(255, 235, 140, ${brightAlpha * 0.9})`;
+                    ctx.beginPath();
+                    ctx.arc(this.x, this.y, sizeVar * 0.4, 0, Math.PI * 2);
+                    ctx.fill();
+                    ctx.shadowBlur = 0;
+                } 
+                else if (this.type === 'galaxy_bridge') {
+                    // 银河桥粒子：带光晕的亮星尘
+                    let grad = ctx.createRadialGradient(this.x, this.y, 0, this.x, this.y, this.size * 1.8);
+                    grad.addColorStop(0, getSoftColor(alpha * 0.9, 'galaxy_bridge', true));
+                    grad.addColorStop(0.7, getSoftColor(alpha * 0.4, 'galaxy_bridge', false));
+                    grad.addColorStop(1, `hsla(210, 80%, 60%, 0)`);
+                    ctx.fillStyle = grad;
+                    ctx.beginPath();
+                    ctx.arc(this.x, this.y, this.size * 1.8, 0, Math.PI * 2);
+                    ctx.fill();
+                    ctx.fillStyle = `rgba(180, 220, 255, ${alpha * 0.8})`;
+                    ctx.beginPath();
+                    ctx.arc(this.x, this.y, this.size * 0.6, 0, Math.PI * 2);
+                    ctx.fill();
+                }
+                else if (this.type === 'star_burst') {
+                    ctx.fillStyle = getSoftColor(alpha * 0.9, 'star_burst');
+                    ctx.shadowBlur = 8;
+                    ctx.shadowColor = `#FFB347`;
+                    ctx.beginPath();
+                    ctx.arc(this.x, this.y, this.size * 0.9, 0, Math.PI * 2);
+                    ctx.fill();
+                    ctx.fillStyle = `rgba(255, 210, 90, ${alpha * 0.7})`;
+                    ctx.beginPath();
+                    ctx.arc(this.x, this.y, this.size * 0.5, 0, Math.PI * 2);
+                    ctx.fill();
+                    ctx.shadowBlur = 0;
+                }
+                else if (this.type === 'firework' || this.type === 'galaxy_core') {
+                    ctx.fillStyle = getSoftColor(alpha * 0.8, this.type);
+                    ctx.beginPath();
+                    ctx.arc(this.x, this.y, this.size * 1.2, 0, Math.PI * 2);
+                    ctx.fill();
+                    if (this.type === 'galaxy_core') {
+                        ctx.fillStyle = `rgba(255, 200, 210, ${alpha * 0.5})`;
+                        ctx.beginPath();
+                        ctx.arc(this.x, this.y, this.size * 0.7, 0, Math.PI * 2);
+                        ctx.fill();
+                    }
+                } 
+                else if (this.type === 'trail') {
+                    const gradient = ctx.createRadialGradient(this.x, this.y, 0, this.x, this.y, this.size * 2.2);
+                    gradient.addColorStop(0, getSoftColor(alpha * 0.9, 'trail', true));
+                    gradient.addColorStop(0.6, getSoftColor(alpha * 0.4, 'trail', false));
+                    gradient.addColorStop(1, `hsla(190, 70%, 60%, 0)`);
+                    ctx.fillStyle = gradient;
+                    ctx.beginPath();
+                    ctx.arc(this.x, this.y, this.size * 2.2, 0, Math.PI * 2);
+                    ctx.fill();
+                    ctx.fillStyle = `rgba(180, 230, 255, ${alpha * 0.8})`;
+                    ctx.beginPath();
+                    ctx.arc(this.x, this.y, this.size * 0.6, 0, Math.PI * 2);
+                    ctx.fill();
+                }
+                else {
+                    ctx.fillStyle = getSoftColor(alpha * 0.6, 'idle');
+                    ctx.beginPath();
+                    ctx.arc(this.x, this.y, this.size, 0, Math.PI * 2);
+                    ctx.fill();
+                }
+            }
+        }
+
+        // ========== 手势辅助 ==========
+        function getDistance(p1, p2) {
+            return Math.hypot(p1.x - p2.x, p1.y - p2.y);
+        }
+        
+        function isPinchAccurate(landmarks) {
+            return getDistance(landmarks[4], landmarks[8]) < 0.058;
+        }
+        
+        function isHandOpen(landmarks) {
+            const wrist = landmarks[0];
+            return (getDistance(landmarks[8], wrist) > getDistance(landmarks[6], wrist) &&
+                    getDistance(landmarks[12], wrist) > getDistance(landmarks[10], wrist) &&
+                    getDistance(landmarks[16], wrist) > getDistance(landmarks[14], wrist) &&
+                    getDistance(landmarks[20], wrist) > getDistance(landmarks[18], wrist));
+        }
+        
+        function isPalmFacingCamera(landmarks) {
+            const palmZ = landmarks[9].z;
+            const avgTipZ = (landmarks[8].z + landmarks[12].z + landmarks[16].z + landmarks[20].z) / 4;
+            return avgTipZ < palmZ - 0.025;
+        }
+        
+        let lastHandState = { lastFingerX: 0, lastFingerY: 0, valid: false };
+        
+        // 生成金色星流
+        function addStarStream(cx, cy, isFollowing = true, count = 3) {
+            for (let i = 0; i < count; i++) {
+                if (isFollowing) {
+                    particles.push(new Particle(cx, cy, 'star_stream', 0, 0, 0.85, true));
+                } else {
+                    particles.push(new Particle(cx + (Math.random()-0.5)*35, cy + (Math.random()-0.5)*35, 'star_stream', (Math.random()-0.5)*1.0, (Math.random()-0.5)*0.8 - 0.5, 0.75, false));
+                }
+            }
+        }
+        
+        function addFirework(x, y) {
+            for (let i = 0; i < 6; i++) particles.push(new Particle(x, y, 'firework', 0, 0, 1.0));
+        }
+        
+        function addGalaxyCore(x, y, intensity) {
+            let num = Math.min(3 + Math.floor(intensity * 2), 7);
+            for (let i = 0; i < num; i++) {
+                let angle = Math.random() * Math.PI * 2;
+                let speed = (Math.random() * 1.0 + 0.3) * intensity;
+                particles.push(new Particle(x, y, 'galaxy_core', Math.cos(angle)*speed, Math.sin(angle)*speed, intensity * 0.7));
+            }
+        }
+        
+        // 生成银河桥粒子：沿线段连续生成，并赋予向外扩散的速度
+        function generateBridgeParticles(bridge) {
+            if (!bridge.active) return;
+            const { pointA, pointB, intensity, length } = bridge;
+            if (length < 5) return;
+            
+            // 根据长度决定粒子数量：越长粒子越多，但限制每帧最多25个
+            let particleCount = Math.min(Math.floor(length / 25) + 3, 18);
+            for (let i = 0; i < particleCount; i++) {
+                // 随机在线段上取点
+                let t = Math.random();
+                let px = pointA.x + (pointB.x - pointA.x) * t;
+                let py = pointA.y + (pointB.y - pointA.y) * t;
+                // 垂直方向微小偏移，增加立体感
+                let perpX = (pointB.y - pointA.y) * (Math.random() - 0.5) * 0.3;
+                let perpY = (pointB.x - pointA.x) * (0.5 - Math.random()) * 0.3;
+                px += perpX;
+                py += perpY;
+                
+                // 速度方向：沿线段向外（从中心向两端）或者随机扩散
+                let dirX = (px - (pointA.x + pointB.x)/2);
+                let dirY = (py - (pointA.y + pointB.y)/2);
+                let lenDir = Math.hypot(dirX, dirY);
+                if (lenDir > 0.01) {
+                    dirX /= lenDir;
+                    dirY /= lenDir;
+                }
+                let speed = (Math.random() * 2.5 + 1.2) * intensity;
+                let vx = dirX * speed;
+                let vy = dirY * speed;
+                // 增加随机扰动
+                vx += (Math.random() - 0.5) * 1.2;
+                vy += (Math.random() - 0.5) * 1.2;
+                particles.push(new Particle(px, py, 'galaxy_bridge', vx, vy, intensity * 0.8));
+            }
+        }
+        
+        // 清除跟随粒子
+        function killFollowingParticles() {
+            for (let i = 0; i < particles.length; i++) {
+                if (particles[i].type === 'star_stream' && particles[i].isFollowing === true) {
+                    particles[i].isFollowing = false;
+                    particles[i].decay *= 2.2;
+                    particles[i].vx = (Math.random() - 0.5) * 1.0;
+                    particles[i].vy = (Math.random() - 0.5) * 0.8 - 0.4;
+                }
+            }
+        }
+        
+        // ========== MediaPipe 主逻辑 ==========
+        const hands = new Hands({ locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}` });
+        hands.setOptions({ maxNumHands: 2, modelComplexity: 1, minDetectionConfidence: 0.7, minTrackingConfidence: 0.7 });
+        
+        function onResults(results) {
+            loadingElement.style.display = 'none';
+            frameCount++;
+            
+            canvasCtx.fillStyle = 'rgba(3, 3, 15, 0.2)';
+            canvasCtx.fillRect(0, 0, canvasElement.width, canvasElement.height);
+            canvasCtx.globalCompositeOperation = 'lighter';
+            
+            const landmarksList = results.multiHandLandmarks;
+            const handCount = landmarksList ? landmarksList.length : 0;
+            
+            if (handCount > 0) {
+                aiStatusElement.textContent = `✨ 星流 · ${handCount}手 ✨`;
+                aiStatusElement.classList.add('active');
+            } else {
+                aiStatusElement.textContent = `🌙 等待手势召唤`;
+                aiStatusElement.classList.remove('active');
+            }
+            
+            let singlePinchTarget = null;
+            let isCurrentlyPinching = false;
+            
+            // 更新银河桥状态 (先默认不激活)
+            let newBridgeActive = false;
+            let newPointA = { x: 0, y: 0 };
+            let newPointB = { x: 0, y: 0 };
+            let newIntensity = 0;
+            let newLength = 0;
+            
+            // --- 单手模式 ---
+            if (handCount === 1) {
+                const lm = landmarksList[0];
+                const indexTip = lm[8];
+                const thumbTip = lm[4];
+                const palmCenter = lm[9];
+                const isPinching = isPinchAccurate(lm);
+                const isOpen = isHandOpen(lm);
+                const isFacing = isPalmFacingCamera(lm);
+                const pinchMidX = ((indexTip.x + thumbTip.x) / 2) * canvasElement.width;
+                const pinchMidY = ((indexTip.y + thumbTip.y) / 2) * canvasElement.height;
+                const indexX = indexTip.x * canvasElement.width;
+                const indexY = indexTip.y * canvasElement.height;
+                
+                if (isPinching) {
+                    isCurrentlyPinching = true;
+                    singlePinchTarget = { x: pinchMidX, y: pinchMidY };
+                    if (frameCount % 1 === 0) {
+                        addStarStream(pinchMidX, pinchMidY, true, 2);
+                    }
+                } 
+                else if (isOpen && isFacing) {
+                    if (frameCount % 5 === 0) {
+                        addFirework(palmCenter.x * canvasElement.width, palmCenter.y * canvasElement.height);
+                    }
+                } 
+                else {
+                    // 拖尾
+                    const lastX = lastHandState.lastFingerX;
+                    const lastY = lastHandState.lastFingerY;
+                    const curX = indexTip.x;
+                    const curY = indexTip.y;
+                    if (lastHandState.valid) {
+                        const dx = curX - lastX;
+                        const dy = curY - lastY;
+                        const distMove = Math.hypot(dx, dy);
+                        if (distMove > 0.008) {
+                            let steps = Math.min(Math.floor(distMove * 24) + 1, 8);
+                            for (let s = 0; s < steps; s++) {
+                                const t = s / steps;
+                                const ease = t * t;
+                                const px = (lastX + dx * ease) * canvasElement.width;
+                                const py = (lastY + dy * ease) * canvasElement.height;
+                                const vx = dx * canvasElement.width * 0.12;
+                                const vy = dy * canvasElement.height * 0.12;
+                                const offsetX = (Math.random() - 0.5) * 2.5;
+                                const offsetY = (Math.random() - 0.5) * 2.5;
+                                particles.push(new Particle(px + offsetX, py + offsetY, 'trail', vx + (Math.random()-0.5)*0.5, vy + (Math.random()-0.5)*0.5, 0.85));
+                            }
+                        }
+                    }
+                    lastHandState.lastFingerX = indexTip.x;
+                    lastHandState.lastFingerY = indexTip.y;
+                    lastHandState.valid = true;
+                }
+                if (isPinching) lastHandState.valid = false;
+                // 单手模式下桥无效
+                galaxyBridge.active = false;
+            } 
+            else if (handCount >= 2) {
+                // 双手模式：构建银河桥
+                const handList = landmarksList.slice(0, 2);
+                const leftHand = handList[0][9].x < handList[1][9].x ? handList[0] : handList[1];
+                const rightHand = handList[0][9].x < handList[1][9].x ? handList[1] : handList[0];
+                const leftPalm = leftHand[9];
+                const rightPalm = rightHand[9];
+                const leftPalmX = leftPalm.x * canvasElement.width;
+                const leftPalmY = leftPalm.y * canvasElement.height;
+                const rightPalmX = rightPalm.x * canvasElement.width;
+                const rightPalmY = rightPalm.y * canvasElement.height;
+                const pixelDist = Math.hypot(leftPalmX - rightPalmX, leftPalmY - rightPalmY);
+                const maxPossibleDist = Math.hypot(canvasElement.width, canvasElement.height);
+                let pixelRatio = Math.min(pixelDist / (maxPossibleDist * 0.65), 1.2);
+                
+                const distBetween = getDistance(leftPalm, rightPalm);
+                const yDiff = Math.abs(leftPalm.y - rightPalm.y);
+                const centerX = (leftPalmX + rightPalmX) / 2;
+                const centerY = (leftPalmY + rightPalmY) / 2;
+                
+                // 双手捏合星爆
+                let anyPinch = false;
+                for (let idx = 0; idx < handList.length; idx++) {
+                    if (isPinchAccurate(handList[idx])) {
+                        anyPinch = true;
+                        const thumb = handList[idx][4], indexF = handList[idx][8];
+                        const px = ((thumb.x + indexF.x) / 2) * canvasElement.width;
+                        const py = ((thumb.y + indexF.y) / 2) * canvasElement.height;
+                        if (frameCount % 2 === 0) {
+                            addStarStream(px, py, false, 3);
+                        }
+                    }
+                }
+                if (anyPinch) isCurrentlyPinching = true;
+                
+                // 判断是合十还是拉开
+                if (distBetween < 0.22 && yDiff < 0.22) {
+                    // 合十状态：生成星系漩涡，并清除银河桥
+                    if (frameCount % 4 === 0) {
+                        addGalaxyCore(centerX, centerY, 1.0);
+                        for (let i = 0; i < 4; i++) {
+                            let angleSpiral = frameCount * 0.08 + i;
+                            let rad = 35;
+                            let sx = centerX + Math.cos(angleSpiral) * rad;
+                            let sy = centerY + Math.sin(angleSpiral) * rad;
+                            particles.push(new Particle(sx, sy, 'galaxy_core', (Math.random()-0.5)*1.2, (Math.random()-0.5)*1.2, 0.9));
+                        }
+                    }
+                    // 桥失效
+                    galaxyBridge.active = false;
+                } 
+                else if (distBetween > 0.12) {
+                    // 拉开状态：激活银河桥，并持续更新两端点
+                    let rawIntensity = Math.min(pixelRatio * 1.6, 2.2);
+                    if (rawIntensity < 0.3) rawIntensity = 0.4;
+                    newBridgeActive = true;
+                    newPointA = { x: leftPalmX, y: leftPalmY };
+                    newPointB = { x: rightPalmX, y: rightPalmY };
+                    newIntensity = rawIntensity;
+                    newLength = pixelDist;
+                    
+                    // 每帧生成桥粒子
+                    if (frameCount % 1 === 0) {
+                        generateBridgeParticles({ active: true, pointA: newPointA, pointB: newPointB, intensity: newIntensity, length: newLength });
+                    }
+                } else {
+                    galaxyBridge.active = false;
+                }
+                lastHandState.valid = false;
+            } 
+            else {
+                // 无手：桥失效
+                galaxyBridge.active = false;
+                if (frameCount % 18 === 0 && particles.length < MAX_PARTICLES - 60) {
+                    let rx = Math.random() * canvasElement.width;
+                    let ry = Math.random() * canvasElement.height;
+                    particles.push(new Particle(rx, ry, 'idle', (Math.random()-0.5)*0.15, (Math.random()-0.5)*0.1));
+                }
+                lastHandState.valid = false;
+            }
+            
+            // 更新全局桥状态
+            if (newBridgeActive) {
+                galaxyBridge.active = true;
+                galaxyBridge.pointA = newPointA;
+                galaxyBridge.pointB = newPointB;
+                galaxyBridge.intensity = newIntensity;
+                galaxyBridge.length = newLength;
+            } else if (!newBridgeActive && handCount < 2) {
+                // 双手消失，桥失效
+                galaxyBridge.active = false;
+            }
+            
+            // 清除跟随粒子（捏合结束）
+            if (!isCurrentlyPinching && singlePinchTarget === null) {
+                killFollowingParticles();
+            } else if (handCount === 1 && !isCurrentlyPinching && singlePinchTarget === null) {
+                killFollowingParticles();
+            } else if (handCount >= 2 && !isCurrentlyPinching) {
+                killFollowingParticles();
+            }
+            
+            // 更新所有粒子，并传入桥状态用于桥粒子的运动
+            for (let i = particles.length - 1; i >= 0; i--) {
+                const p = particles[i];
+                let targetX = undefined, targetY = undefined;
+                if (p.type === 'star_stream' && p.isFollowing && singlePinchTarget) {
+                    targetX = singlePinchTarget.x;
+                    targetY = singlePinchTarget.y;
+                }
+                // 传递桥状态给银河桥粒子
+                let bridgeState = galaxyBridge.active ? galaxyBridge : null;
+                p.update(targetX, targetY, bridgeState);
+                p.draw(canvasCtx);
+                if (p.life <= 0) particles.splice(i, 1);
+            }
+            
+            // 溢出保护
+            if (particles.length > MAX_PARTICLES) {
+                particles.splice(0, particles.length - MAX_PARTICLES);
+            }
+            
+            canvasCtx.globalCompositeOperation = 'source-over';
+        }
+        
+        hands.onResults(onResults);
+        
+        const camera = new Camera(videoElement, {
+            onFrame: async () => { await hands.send({ image: videoElement }); },
+            width: 640, height: 480
+        });
+        camera.start().catch(err => {
+            loadingElement.innerHTML = "⚠️ 摄像头访问失败，请检查权限";
+            console.error("Camera error:", err);
+        });
+    })();
+</script>
+</body>
+</html>
